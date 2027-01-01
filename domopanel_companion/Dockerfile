@@ -1,4 +1,5 @@
-FROM python:3.12-alpine
+ARG BUILD_FROM=python:3.12-alpine
+FROM $BUILD_FROM
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -8,6 +9,7 @@ RUN apk add --no-cache \
     ca-certificates \
     curl \
     iproute2 \
+    openssl \
     restic \
     sqlite \
     wireguard-tools
@@ -17,6 +19,7 @@ WORKDIR /opt/domopanel-companion
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+COPY config.yaml ./config.yaml
 COPY companion ./companion
 COPY blueprints ./blueprints
 COPY run.sh /run.sh

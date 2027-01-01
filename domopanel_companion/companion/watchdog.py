@@ -11,10 +11,17 @@ from typing import Any, Optional
 
 import httpx
 
+from . import __version__
 from .audit import build_health_audit_report
-from .backup_granular import build_local_cloud_tar_gz, run_backup_snapshot, sync_verified_db_rescue_to_cloud
-from .config import CONFIG_DIR, load_options, load_state, save_state
-from .ha_client import check_trusted_proxies, detect_local_ha_protocol, fetch_supervisor_addons
+from .backup_granular import build_local_cloud_tar_gz, run_backup_snapshot, sync_verified_db_rescue_to_cloud, upload_local_config_backup
+from .config import CONFIG_DIR, get_local_restic_password, load_options, load_state, save_state
+from .ha_client import (
+    check_trusted_proxies,
+    create_persistent_notification,
+    detect_local_ha_protocol,
+    dismiss_persistent_notification,
+    fetch_supervisor_addons,
+)
 
 
 def _read_cpu_temp_c() -> Optional[float]:
@@ -87,6 +94,7 @@ async def send_single_heartbeat() -> dict[str, Any]:
     addons = await fetch_supervisor_addons()
 
     payload = {
+        "addon_version": __version__,
         "ha_version": proto.get("ha_version"),
         "ha_reachable": bool(proto.get("api_reachable")),
         "local_https_detected": bool(proto.get("local_https_detected")),
@@ -117,6 +125,33 @@ async def send_single_heartbeat() -> dict[str, Any]:
             state["last_heartbeat_ok"] = True
             if isinstance(data.get("modules"), dict):
                 state["modules"].update(data["modules"])
+
+            # Sincronizar avisos de mantenimiento en la campanita nativa de Home Assistant
+            active_notices = data.get("active_notices") or []
+            dismiss_ids = data.get("dismiss_notice_ids") or []
+            synced_notices = state.get("synced_notices")
+            if not isinstance(synced_notices, dict):
+                synced_notices = {}
+            for n in active_notices:
+                if not isinstance(n, dict):
+                    continue
+                nid = str(n.get("notification_id") or "").strip()
+                ver = str(n.get("updated_at_iso") or n.get("status") or "1")
+                if not nid or synced_notices.get(nid) == ver:
+                    continue
+                ok_n = await create_persistent_notification(
+                    nid,
+                    str(n.get("title") or "DomoPanel"),
+                    str(n.get("message") or n.get("raw_title") or ""),
+                )
+                if ok_n:
+                    synced_notices[nid] = ver
+            for did in dismiss_ids:
+                did_s = str(did or "").strip()
+                if did_s and did_s in synced_notices:
+                    await dismiss_persistent_notification(did_s)
+                    synced_notices.pop(did_s, None)
+            state["synced_notices"] = synced_notices
             save_state(state)
 
             # Ejecutar órdenes remotas solicitadas desde domopanel.com (ej. lanzar auditoría o backup)
@@ -134,17 +169,17 @@ async def send_single_heartbeat() -> dict[str, Any]:
             elif pending_cmd == "run_backup":
                 bak = await asyncio.to_thread(
                     run_backup_snapshot,
-                    password=str(opts.get("backup_password") or ""),
+                    password=get_local_restic_password(),
                 )
                 ok_tar, tar_bytes, tar_msg = await asyncio.to_thread(build_local_cloud_tar_gz)
                 if ok_tar and tar_bytes:
                     try:
-                        await client.post(
-                            f"{control_url}/api/companion/local-backup/upload",
-                            headers={"Authorization": f"Bearer {token}"},
-                            data={"trigger": "scheduled"},
-                            files={"archive": ("companion_backup.tar.gz", tar_bytes, "application/gzip")},
-                            timeout=45.0,
+                        await upload_local_config_backup(
+                            control_url,
+                            token,
+                            tar_bytes,
+                            trigger="scheduled",
+                            raw_size_bytes=int(bak.get("raw_bytes") or 0),
                         )
                     except Exception:
                         pass
@@ -183,7 +218,7 @@ async def watchdog_background_loop() -> None:
         opts = load_options()
         state = load_state()
         interval = int(opts.get("heartbeat_interval_sec") or 60)
-        if state.get("paired") and opts.get("enable_watchdog", True):
+        if state.get("paired"):
             try:
                 await send_single_heartbeat()
             except Exception:

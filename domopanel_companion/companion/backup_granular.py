@@ -14,9 +14,11 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -39,15 +41,35 @@ _CLOUD_EXCLUDE_PARTS = {
     ".cloud",
     "node_modules",
     "media",
+    ".git",
+    ".esphome",
+    "log",
+    "logs",
+}
+
+_CLOUD_EXCLUDE_EXTS = {
+    ".bin",
+    ".ota",
+    ".img",
+    ".iso",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".xz",
+    ".mp4",
+    ".mkv",
+    ".avi",
+    ".mov",
 }
 
 
 def build_local_cloud_tar_gz(
     config_dir: Path = CONFIG_DIR,
     addon_configs_dir: Path = ADDON_CONFIGS_DIR,
-    max_bytes: int = 19 * 1024 * 1024,
+    max_bytes: int = 48 * 1024 * 1024,
 ) -> tuple[bool, bytes, str]:
-    """Empaqueta configuración + .storage + complementos (sin home-assistant_v2.db) en un .tar.gz listo para subir a DomoPanel Cloud."""
+    """Empaqueta configuración + .storage + complementos (sin home-assistant_v2.db ni binarios pesados) en un .tar.gz listo para subir a DomoPanel Cloud."""
     buf = io.BytesIO()
     files_added = 0
     try:
@@ -62,7 +84,9 @@ def build_local_cloud_tar_gz(
                     name_low = p.name.lower()
                     if name_low.startswith("home-assistant_v2.db") or name_low.endswith(".log") or ".log." in name_low:
                         continue
-                    if p.stat().st_size > 10 * 1024 * 1024:
+                    if p.suffix.lower() in _CLOUD_EXCLUDE_EXTS:
+                        continue
+                    if p.stat().st_size > 8 * 1024 * 1024:
                         continue
                     tf.add(str(p), arcname=f"config/{rel.as_posix()}", recursive=False)
                     files_added += 1
@@ -73,13 +97,13 @@ def build_local_cloud_tar_gz(
                     rel = p.relative_to(addon_configs_dir)
                     if any(part in _CLOUD_EXCLUDE_PARTS for part in rel.parts):
                         continue
-                    if p.name.lower().endswith(".log") or p.stat().st_size > 5 * 1024 * 1024:
+                    if p.name.lower().endswith(".log") or p.suffix.lower() in _CLOUD_EXCLUDE_EXTS or p.stat().st_size > 4 * 1024 * 1024:
                         continue
                     tf.add(str(p), arcname=f"addon_configs/{rel.as_posix()}", recursive=False)
                     files_added += 1
         raw = buf.getvalue()
         if len(raw) > max_bytes:
-            return False, b"", f"El archivo comprimido ({len(raw)/(1024*1024):.1f} MB) supera el límite de 19 MB."
+            return False, b"", f"El archivo comprimido ({len(raw)/(1024*1024):.1f} MB) supera el límite de 48 MB."
         return True, raw, f"Paquete listo ({files_added} ficheros, {len(raw)/1024:.0f} KB)."
     except Exception as exc:
         return False, b"", str(exc)
@@ -296,6 +320,243 @@ def build_verified_db_rescue_gz(
                     pass
 
 
+DPENC2_MAGIC = b"DPENC2"
+
+
+def encrypt_dpenc2_file(src_path: Path, dst_path: Path, enc_key_hex: str, mac_key_hex: str) -> None:
+    """Cifra un archivo en streaming con Encrypt-then-MAC DPENC2 (AES-256-CTR + HMAC-SHA256) usando openssl."""
+    nonce = secrets.token_bytes(16)
+    tmp_ct = dst_path.with_suffix(dst_path.suffix + ".ct")
+    try:
+        res = subprocess.run(
+            ["openssl", "enc", "-aes-256-ctr", "-K", enc_key_hex, "-iv", nonce.hex(), "-in", str(src_path), "-out", str(tmp_ct)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Error cifrando DPENC2 con openssl: {(res.stderr or '')[:160]}")
+        mac_key = bytes.fromhex(mac_key_hex)
+        h = hmac.new(mac_key, digestmod=hashlib.sha256)
+        with open(dst_path, "wb") as fout, open(tmp_ct, "rb") as fct:
+            header = DPENC2_MAGIC + nonce
+            fout.write(header)
+            h.update(header)
+            while True:
+                chunk = fct.read(1024 * 1024)
+                if not chunk:
+                    break
+                fout.write(chunk)
+                h.update(chunk)
+            fout.write(h.digest())
+    finally:
+        tmp_ct.unlink(missing_ok=True)
+
+
+def decrypt_dpenc2_file(src_path: Path, dst_path: Path, enc_key_hex: str, mac_key_hex: str) -> None:
+    """Verifica HMAC-SHA256 y descifra un archivo DPENC2 en streaming usando openssl."""
+    total_size = src_path.stat().st_size
+    with open(src_path, "rb") as fin:
+        magic = fin.read(6)
+    if magic != DPENC2_MAGIC:
+        shutil.copy2(src_path, dst_path)
+        return
+    if total_size < 6 + 16 + 32:
+        raise RuntimeError("Archivo DPENC2 truncado.")
+    payload_end = total_size - 32
+    mac_key = bytes.fromhex(mac_key_hex)
+    h = hmac.new(mac_key, digestmod=hashlib.sha256)
+    with open(src_path, "rb") as fin:
+        rem = payload_end
+        while rem > 0:
+            chunk = fin.read(min(1024 * 1024, rem))
+            if not chunk:
+                break
+            h.update(chunk)
+            rem -= len(chunk)
+        stored_tag = fin.read(32)
+    if not hmac.compare_digest(h.digest(), stored_tag):
+        raise RuntimeError("Fallo de integridad HMAC-SHA256 al descifrar DPENC2.")
+
+    tmp_ct = src_path.with_suffix(src_path.suffix + ".ct")
+    try:
+        with open(src_path, "rb") as fin, open(tmp_ct, "wb") as fct:
+            fin.seek(6)
+            nonce = fin.read(16)
+            rem = payload_end - 22
+            while rem > 0:
+                chunk = fin.read(min(1024 * 1024, rem))
+                if not chunk:
+                    break
+                fct.write(chunk)
+                rem -= len(chunk)
+        res = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-256-ctr", "-K", enc_key_hex, "-iv", nonce.hex(), "-in", str(tmp_ct), "-out", str(dst_path)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Error descifrando DPENC2 con openssl: {(res.stderr or '')[:160]}")
+    finally:
+        tmp_ct.unlink(missing_ok=True)
+
+
+def measure_local_config_raw_bytes(
+    config_dir: Path = CONFIG_DIR,
+    addon_configs_dir: Path = ADDON_CONFIGS_DIR,
+) -> int:
+    """Calcula el tamaño lógico sin comprimir de la configuración local (excluyendo BD y logs)."""
+    total = 0
+    if config_dir.exists():
+        for p in config_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(config_dir)
+            if any(part in _CLOUD_EXCLUDE_PARTS for part in rel.parts):
+                continue
+            name_low = p.name.lower()
+            if name_low.startswith("home-assistant_v2.db") or name_low.endswith(".log") or ".log." in name_low:
+                continue
+            try:
+                total += p.stat().st_size
+            except Exception:
+                pass
+    if addon_configs_dir.exists():
+        for p in addon_configs_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(addon_configs_dir)
+            if any(part in _CLOUD_EXCLUDE_PARTS for part in rel.parts):
+                continue
+            if p.name.lower().endswith(".log"):
+                continue
+            try:
+                total += p.stat().st_size
+            except Exception:
+                pass
+    return total
+
+
+def _save_local_snap_size(snap_id: str, raw_bytes: int) -> None:
+    p = DATA_DIR / "local_snap_sizes.json"
+    data: dict[str, int] = {}
+    if p.exists():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = {str(k): int(v) for k, v in loaded.items()}
+        except Exception:
+            data = {}
+    data[str(snap_id)[:12]] = int(raw_bytes)
+    if len(data) > 40:
+        for k in list(data.keys())[:-40]:
+            data.pop(k, None)
+    try:
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_local_snap_sizes() -> dict[str, int]:
+    p = DATA_DIR / "local_snap_sizes.json"
+    if not p.exists():
+        return {}
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        return {str(k): int(v) for k, v in loaded.items()} if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+async def upload_local_config_backup(
+    control_url: str,
+    token: str,
+    tar_bytes: bytes,
+    *,
+    trigger: str = "manual",
+    raw_size_bytes: int = 0,
+) -> dict[str, Any]:
+    """Sube la copia de configuración directamente a S3 UE cifrada (DPENC2) mediante URL prefirmada,
+    con fallback automático al Control Plane si S3 no está configurado."""
+    base = control_url.rstrip("/")
+    hdrs = {"Authorization": f"Bearer {token}"}
+    tar_mb = round(len(tar_bytes) / (1024 * 1024), 2)
+
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            rq = await client.post(
+                f"{base}/api/companion/local-backup/request-upload",
+                headers=hdrs,
+                json={"size_bytes": len(tar_bytes)},
+            )
+        if rq.status_code == 401:
+            return {"ok": False, "unauthorized": True}
+        req_data = rq.json() if rq.status_code == 200 else {"mode": "direct"}
+    except Exception:
+        req_data = {"mode": "direct"}
+
+    if req_data.get("mode") == "s3" and req_data.get("upload_url"):
+        tmp_dir = Path(tempfile.mkdtemp(prefix="dp_s3_cfg_"))
+        try:
+            plain_p = tmp_dir / "cfg.tar.gz"
+            enc_p = tmp_dir / "cfg.tar.gz.enc"
+            plain_p.write_bytes(tar_bytes)
+            await asyncio.to_thread(
+                encrypt_dpenc2_file,
+                plain_p,
+                enc_p,
+                str(req_data["enc_key_hex"]),
+                str(req_data["mac_key_hex"]),
+            )
+            enc_bytes = enc_p.read_bytes()
+            async with httpx.AsyncClient(timeout=120.0) as s3_cli:
+                rp = await s3_cli.put(
+                    str(req_data["upload_url"]),
+                    content=enc_bytes,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+            if rp.status_code not in (200, 201, 204):
+                return {"ok": False, "message": f"⚠️ Error subiendo copia a la nube (HTTP {rp.status_code})."}
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                rc = await client.post(
+                    f"{base}/api/companion/local-backup/confirm-upload",
+                    headers=hdrs,
+                    json={
+                        "snap_id": req_data["snap_id"],
+                        "trigger": trigger,
+                        "plain_size_bytes": len(tar_bytes),
+                        "raw_size_bytes": int(raw_size_bytes or 0),
+                    },
+                )
+            if rc.status_code == 401:
+                return {"ok": False, "unauthorized": True}
+            if rc.status_code == 200:
+                return {"ok": True, "storage": "s3", "message": f"Copia de configuración subida a la nube ({tar_mb} MB)."}
+            return {"ok": False, "message": f"⚠️ Error confirmando copia en la nube (HTTP {rc.status_code})."}
+        except Exception as exc:
+            return {"ok": False, "message": f"⚠️ Error subiendo configuración a la nube: {str(exc)[:110]}"}
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Fallback clásico directo al Control Plane
+    try:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            r = await client.post(
+                f"{base}/api/companion/local-backup/upload",
+                headers=hdrs,
+                data={"trigger": trigger},
+                files={"archive": ("companion_backup.tar.gz", tar_bytes, "application/gzip")},
+            )
+        if r.status_code == 401:
+            return {"ok": False, "unauthorized": True}
+        if r.status_code == 200:
+            return {"ok": True, "storage": "direct", "message": f"Copia de configuración subida a la nube UE ({tar_mb} MB)."}
+        return {"ok": False, "message": f"⚠️ Error subiendo configuración a nube (HTTP {r.status_code})."}
+    except Exception as exc:
+        return {"ok": False, "message": f"⚠️ Sin subida a nube: {str(exc)[:100]}"}
+
+
 async def sync_verified_db_rescue_to_cloud(
     control_url: str,
     token: str,
@@ -350,7 +611,74 @@ async def sync_verified_db_rescue_to_cloud(
 
     tmp_dir = Path(res["tmp_dir"])
     gz_path = Path(res["gz_path"])
+    gz_mb = round(res["gz_bytes"] / (1024 * 1024), 2)
     try:
+        # Intentar subida directa cifrada (DPENC2) a S3 UE mediante URL prefirmada
+        req_data: dict[str, Any] = {"mode": "direct"}
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                rq = await client.post(
+                    f"{base}/api/companion/local-db-rescue/request-upload",
+                    headers=hdrs,
+                    json={"gz_bytes": int(res["gz_bytes"])},
+                )
+            if rq.status_code == 401:
+                return {"ok": False, "unauthorized": True}
+            if rq.status_code == 200:
+                req_data = rq.json()
+        except Exception:
+            req_data = {"mode": "direct"}
+
+        if req_data.get("mode") == "s3" and req_data.get("upload_url"):
+            enc_path = tmp_dir / "home-assistant_v2.db.gz.enc"
+            await asyncio.to_thread(
+                encrypt_dpenc2_file,
+                gz_path,
+                enc_path,
+                str(req_data["enc_key_hex"]),
+                str(req_data["mac_key_hex"]),
+            )
+            enc_size = enc_path.stat().st_size
+
+            async def _file_chunks():
+                with open(enc_path, "rb") as f:
+                    while True:
+                        ch = f.read(1024 * 1024)
+                        if not ch:
+                            break
+                        yield ch
+
+            async with httpx.AsyncClient(timeout=600.0) as s3_cli:
+                rp = await s3_cli.put(
+                    str(req_data["upload_url"]),
+                    content=_file_chunks(),
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(enc_size),
+                    },
+                )
+            if rp.status_code not in (200, 201, 204):
+                return {"ok": False, "message": f"Error subiendo BD verificada a la nube (HTTP {rp.status_code})."}
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                rc = await client.post(
+                    f"{base}/api/companion/local-db-rescue/confirm-upload",
+                    headers=hdrs,
+                    json={
+                        "copy_id": req_data["copy_id"],
+                        "raw_bytes": int(res["raw_bytes"]),
+                        "gz_bytes": int(res["gz_bytes"]),
+                        "statistics_rows": int(res["statistics_rows"]),
+                        "sha256": str(res["sha256"]),
+                        "trigger": trigger,
+                    },
+                )
+            if rc.status_code == 401:
+                return {"ok": False, "unauthorized": True}
+            if rc.status_code == 200:
+                return {"ok": True, "uploaded": True, "storage": "s3", "message": f"BD histórica verificada (pre-ITV) subida a la nube ({gz_mb} MB)."}
+            return {"ok": False, "message": f"Error confirmando BD en la nube (HTTP {rc.status_code}): {rc.text[:120]}"}
+
+        # Fallback clásico al Control Plane
         async with httpx.AsyncClient(timeout=300.0) as client:
             with open(gz_path, "rb") as fgz:
                 ru = await client.post(
@@ -365,7 +693,6 @@ async def sync_verified_db_rescue_to_cloud(
                     files={"db_gz": ("home-assistant_v2.db.gz", fgz, "application/gzip")},
                 )
         if ru.status_code == 200:
-            gz_mb = round(res["gz_bytes"] / (1024 * 1024), 2)
             return {"ok": True, "uploaded": True, "message": f"BD histórica verificada (pre-ITV) subida ({gz_mb} MB)."}
         return {"ok": False, "message": f"Error subiendo BD verificada (HTTP {ru.status_code}): {ru.text[:140]}"}
     except Exception as exc:
@@ -594,53 +921,55 @@ def run_backup_snapshot(
         if init_res.returncode != 0 and "already initialized" not in (init_res.stderr or "").lower():
             return {"ok": False, "error": f"No se pudo inicializar el repositorio cifrado: {init_res.stderr[:240]}"}
 
-    with tempfile.TemporaryDirectory(prefix="dp_bak_") as tmp:
-        tmp_path = Path(tmp)
-        consistent_db = _safe_sqlite_snapshot(config_dir, tmp_path)
-        targets = [str(config_dir)]
-        if addon_configs_dir.exists():
-            targets.append(str(addon_configs_dir))
-        if consistent_db:
-            targets.append(str(consistent_db))
+    # Copias locales cifradas = SOLO configuración (sin home-assistant_v2.db) para que tarden ~2 s y no inflen el disco
+    targets = [str(config_dir)]
+    if addon_configs_dir.exists():
+        targets.append(str(addon_configs_dir))
 
-        cmd = [
-            "restic",
-            "backup",
-            *targets,
-            "--tag",
-            "domopanel-companion",
-            "--exclude",
-            "home-assistant_v2.db",
-            "--exclude",
-            "home-assistant_v2.db-wal",
-            "--exclude",
-            "home-assistant_v2.db-shm",
-            "--exclude",
-            "*.log*",
-            "--json",
-        ]
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
-        if res.returncode != 0:
-            return {"ok": False, "error": (res.stderr or res.stdout)[:300]}
+    cmd = [
+        "restic",
+        "backup",
+        *targets,
+        "--tag",
+        "domopanel-companion",
+        "--exclude",
+        "home-assistant_v2.db",
+        "--exclude",
+        "home-assistant_v2.db-wal",
+        "--exclude",
+        "home-assistant_v2.db-shm",
+        "--exclude",
+        "*.log*",
+        "--json",
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+    if res.returncode != 0:
+        return {"ok": False, "error": (res.stderr or res.stdout)[:300]}
 
-        snap_id = "latest"
-        for line in reversed((res.stdout or "").splitlines()):
-            try:
-                obj = json.loads(line)
-                if obj.get("message_type") == "summary" and obj.get("snapshot_id"):
-                    snap_id = str(obj["snapshot_id"])[:12]
-                    break
-            except Exception:
-                continue
-        # Rotación automática local: conservar las últimas 10 copias cifradas y liberar espacio antiguo
-        subprocess.run(
-            ["restic", "forget", "--tag", "domopanel-companion", "--keep-last", "10", "--prune"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        return {"ok": True, "snapshot_id": snap_id, "engine": "restic", "message": f"Copia local cifrada {snap_id} creada (rotación automática: últimas 10 copias)."}
+    snap_id = "latest"
+    raw_processed = 0
+    for line in reversed((res.stdout or "").splitlines()):
+        try:
+            obj = json.loads(line)
+            if obj.get("message_type") == "summary" and obj.get("snapshot_id"):
+                snap_id = str(obj["snapshot_id"])[:12]
+                raw_processed = int(obj.get("total_bytes_processed") or 0)
+                break
+        except Exception:
+            continue
+    if raw_processed <= 0:
+        raw_processed = measure_local_config_raw_bytes(config_dir, addon_configs_dir)
+    _save_local_snap_size(snap_id, raw_processed)
+    # Rotación automática local: conservar las últimas 10 copias cifradas y liberar espacio antiguo
+    subprocess.run(
+        ["restic", "forget", "--tag", "domopanel-companion", "--keep-last", "10", "--prune"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    size_mb = round(raw_processed / (1024 * 1024), 2)
+    return {"ok": True, "snapshot_id": snap_id, "size_mb": size_mb, "raw_bytes": raw_processed, "engine": "restic", "message": f"Copia local cifrada creada ({size_mb} MB · máx. 10)."}
 
 
 def list_backup_snapshots(
@@ -671,15 +1000,21 @@ def list_backup_snapshots(
     res = subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True, timeout=25)
     if res.returncode != 0:
         return []
+    saved_sizes = _load_local_snap_sizes()
+    fallback_raw = measure_local_config_raw_bytes()
     try:
         raw = json.loads(res.stdout or "[]")
         out = []
         for s in sorted(raw, key=lambda x: x.get("time", ""), reverse=True)[:30]:
+            sid = str(s.get("short_id") or s.get("id", ""))[:12]
+            summ = s.get("summary") if isinstance(s.get("summary"), dict) else {}
+            rbytes = int(summ.get("total_bytes_processed") or saved_sizes.get(sid) or fallback_raw or 0)
             out.append({
-                "id": str(s.get("short_id") or s.get("id", ""))[:12],
+                "id": sid,
                 "time": s.get("time", ""),
                 "hostname": s.get("hostname", ""),
                 "tags": s.get("tags") or [],
+                "size_mb": round(rbytes / (1024 * 1024), 2) if rbytes > 0 else 0,
                 "engine": "restic",
             })
         return out
@@ -735,6 +1070,7 @@ async def restore_granular_snapshot(
     config_dir: Path = CONFIG_DIR,
     addon_configs_dir: Path = ADDON_CONFIGS_DIR,
     db_rescue_gz_path: Optional[Path] = None,
+    cloud_tar_gz_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Restaura granularmente una categoría concreta creando antes un punto 'Deshacer' automático (24 h)."""
     if not (scope in GRANULAR_SCOPES or scope.startswith("addon:")):
@@ -762,7 +1098,33 @@ async def restore_granular_snapshot(
     restored_files: list[str] = []
     try:
         if scope != "database_rescue":
-            if not shutil.which("restic"):
+            if cloud_tar_gz_path and cloud_tar_gz_path.exists():
+                with tempfile.TemporaryDirectory(prefix="dp_cloud_rst_") as tmp:
+                    tmp_path = Path(tmp)
+                    with tarfile.open(cloud_tar_gz_path, "r:gz") as tf:
+                        for member in tf.getmembers():
+                            if member.name.startswith("/") or ".." in Path(member.name).parts:
+                                continue
+                            if member.issym() or member.islnk():
+                                continue
+                            tf.extract(member, path=tmp_path)
+                    src_root = (tmp_path / "addon_configs") if is_addon else (tmp_path / "config")
+                    if not src_root.exists():
+                        return {"ok": False, "error": "La copia de Nube UE no contiene ficheros de configuración válidos.", "undo_id": undo_id}
+                    for src in _resolve_scope_targets(scope, src_root):
+                        if not src.exists():
+                            continue
+                        rel = src.relative_to(src_root)
+                        dst = base_root / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        if src.is_dir():
+                            if dst.exists():
+                                shutil.rmtree(dst)
+                            shutil.copytree(src, dst)
+                        else:
+                            shutil.copy2(src, dst)
+                        restored_files.append(rel.as_posix())
+            elif not shutil.which("restic"):
                 snap_dir = DATA_DIR / "snapshots_dev" / Path(snapshot_id).name
                 src_root = (snap_dir / "addon_configs") if is_addon else (snap_dir / "config")
                 if not src_root.exists():

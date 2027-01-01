@@ -66,8 +66,8 @@ async def detect_local_ha_protocol() -> dict[str, Any]:
         local_port = int(os.environ.get("HA_LOCAL_PORT", "8123"))
         for scheme in ("http", "https"):
             try:
-                r2 = await client.get(f"{scheme}://{local_host}:{local_port}/api/", timeout=3.0)
-                if r2.status_code in (200, 401, 403):
+                r2 = await client.get(f"{scheme}://{local_host}:{local_port}/manifest.json", timeout=3.0)
+                if r2.status_code < 400:
                     result["local_https_detected"] = scheme == "https"
                     if not result["api_reachable"] and not tok:
                         result["detail"] = f"Puerto {local_port} responde en {scheme.upper()}."
@@ -98,6 +98,330 @@ async def fetch_ha_states() -> list[dict[str, Any]]:
             data = r.json()
             return data if isinstance(data, list) else []
     return []
+
+
+async def create_persistent_notification(notification_id: str, title: str, message: str) -> bool:
+    """Crea o actualiza una notificación en la campanita nativa de Home Assistant."""
+    base_url, tok, _ = get_ha_credentials()
+    if not tok or not notification_id:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+            r = await client.post(
+                f"{base_url}/api/services/persistent_notification/create",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={
+                    "notification_id": str(notification_id)[:64],
+                    "title": str(title)[:200],
+                    "message": str(message)[:2000],
+                },
+            )
+            return r.status_code < 300
+    except Exception:
+        return False
+
+
+async def dismiss_persistent_notification(notification_id: str) -> bool:
+    """Descarta una notificación nativa de Home Assistant al finalizar o cancelar un mantenimiento."""
+    base_url, tok, _ = get_ha_credentials()
+    if not tok or not notification_id:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+            r = await client.post(
+                f"{base_url}/api/services/persistent_notification/dismiss",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"notification_id": str(notification_id)[:64]},
+            )
+            return r.status_code < 300
+    except Exception:
+        return False
+
+
+async def fetch_ha_vision_suggestions() -> dict[str, Any]:
+    """Obtiene cámaras, sensores de movimiento/presencia y servicios notify.* reales del HA local."""
+    base_url, tok, _ = get_ha_credentials()
+    cameras: list[dict[str, str]] = []
+    triggers_pri: list[dict[str, str]] = []
+    triggers_other: list[dict[str, str]] = []
+    notify_services: list[str] = ["persistent_notification.create"]
+
+    states = await fetch_ha_states()
+    pri_classes = {"motion", "occupancy", "presence", "door", "opening", "person", "garage_door", "window", "vibration"}
+    for st in states:
+        eid = str(st.get("entity_id") or "").strip()
+        attrs = st.get("attributes") or {}
+        fname = str(attrs.get("friendly_name") or eid).strip()
+        if eid.startswith("camera."):
+            cameras.append({"id": eid, "name": fname})
+        elif eid.startswith("binary_sensor."):
+            dcls = str(attrs.get("device_class") or "").strip().lower()
+            el = eid.lower()
+            is_pri = (dcls in pri_classes) or any(k in el for k in ("motion", "mov", "presen", "occup", "person", "puerta", "door", "cam"))
+            item = {"id": eid, "name": fname}
+            if is_pri:
+                triggers_pri.append(item)
+            else:
+                triggers_other.append(item)
+
+    if tok:
+        try:
+            async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+                rs = await client.get(f"{base_url}/api/services", headers={"Authorization": f"Bearer {tok}"})
+                if rs.status_code == 200 and isinstance(rs.json(), list):
+                    for dom_obj in rs.json():
+                        if str(dom_obj.get("domain") or "") == "notify":
+                            svcs = dom_obj.get("services") or {}
+                            for sname in sorted(svcs.keys()):
+                                full = f"notify.{sname}"
+                                if full not in notify_services:
+                                    notify_services.append(full)
+        except Exception:
+            pass
+
+    cameras.sort(key=lambda x: x["id"])
+    triggers_pri.sort(key=lambda x: x["id"])
+    triggers_other.sort(key=lambda x: x["id"])
+    return {
+        "ok": True,
+        "cameras": cameras[:80],
+        "triggers": (triggers_pri + triggers_other)[:120],
+        "notify_services": notify_services[:60],
+    }
+
+
+def install_vision_shell_command_safely(
+    control_url: str,
+    token: str,
+    config_dir: Path = CONFIG_DIR,
+) -> tuple[bool, str, str]:
+    """Inserta o actualiza shell_command.domopanel_vision_ia en configuration.yaml con copia previa .bak."""
+    cfg_path = config_dir / "configuration.yaml"
+    if not cfg_path.exists():
+        return False, "No se encontró /config/configuration.yaml.", ""
+    raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+
+    if re.search(r"(?m)^shell_command\s*:\s*!include\b", raw):
+        return (
+            False,
+            "Tu configuration.yaml usa 'shell_command: !include ...'. Copia el bloque manualmente en ese archivo incluido.",
+            "",
+        )
+
+    base = (control_url or "").strip().rstrip("/")
+    if not re.match(r"^https://(?:[a-z0-9-]+\.)?domopanel\.com$", base, re.I):
+        return False, "URL de control no autorizada por el complemento.", ""
+    clean_tok = (token or "").strip()
+    if not re.match(r"^[A-Za-z0-9._-]{16,200}$", clean_tok):
+        return False, "Token de vinculación con formato no válido.", ""
+    entry_block = (
+        "  domopanel_vision_ia: >-\n"
+        "    /bin/sh -c '(ls -1t /config/www/vision_ia_*.jpg 2>/dev/null | tail -n +31 | xargs -r rm -f) >/dev/null 2>&1;\n"
+        f'    exec curl -fsS -X POST "{base}/api/companion/vision/analyze"\n'
+        f'    -H "Authorization: Bearer {clean_tok}"\n'
+        "    -F \"camera_id=$1\" -F \"camera_name=$2\" -F \"photo=@$3\"'\n"
+        "    domopanel \"{{ camera_id | default('') }}\" \"{{ camera_name }}\" \"{{ image_path }}\"\n"
+    )
+
+    bak_name = f"configuration.yaml.bak_vision_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+    bak_path = config_dir / bak_name
+    shutil.copy2(cfg_path, bak_path)
+
+    m_sc = re.search(r"(?m)^shell_command\s*:\s*$", raw)
+    if m_sc:
+        lines = raw.splitlines(keepends=True)
+        sc_idx = None
+        for i, ln in enumerate(lines):
+            if re.match(r"^shell_command\s*:\s*$", ln):
+                sc_idx = i
+                break
+        # Buscar final del bloque shell_command
+        end_idx = len(lines)
+        for j in range(sc_idx + 1, len(lines)):
+            if lines[j].strip() and not lines[j].startswith((" ", "\t", "#")):
+                end_idx = j
+                break
+        # Eliminar domopanel_vision_ia / domopanel_ojo_ia previa si ya existía dentro de shell_command
+        sub = lines[sc_idx + 1 : end_idx]
+        new_sub: list[str] = []
+        skip_ojo = False
+        for ln in sub:
+            if re.match(r"^[ \t]{1,4}domopanel_(?:ojo|vision)_ia\s*:", ln):
+                skip_ojo = True
+                continue
+            if skip_ojo:
+                if ln.strip() == "" or re.match(r"^[ \t]{3,}", ln):
+                    continue
+                skip_ojo = False
+            new_sub.append(ln)
+        new_lines = lines[: sc_idx + 1] + [entry_block] + new_sub + lines[end_idx:]
+        new_raw = "".join(new_lines)
+    else:
+        sep = "\n\n" if raw and not raw.endswith("\n\n") else ("\n" if raw and not raw.endswith("\n") else "")
+        new_raw = raw + sep + "# DomoPanel Visión IA (auto-rotación 30 fotos)\nshell_command:\n" + entry_block
+
+    cfg_path.write_text(new_raw, encoding="utf-8")
+    return (
+        True,
+        f"shell_command.domopanel_vision_ia instalado en configuration.yaml (copia previa: {bak_name}). Reinicia Home Assistant 1 vez para activarlo.",
+        bak_name,
+    )
+
+
+_SAFE_CAM_RE = re.compile(r"^camera\.[a-z0-9_]{1,80}$")
+_SAFE_TRIG_RE = re.compile(r"^(?:binary_sensor|sensor|input_boolean)\.[a-z0-9_]{1,80}$")
+_SAFE_MOB_RE = re.compile(r"^notify\.[a-z0-9_]{1,80}$")
+
+
+def install_vision_automation_safely(
+    camera_id: int,
+    camera_name: str,
+    camera_entity: str,
+    trigger_entity: str = "",
+    ha_mobile_service: str = "",
+    config_dir: Path = CONFIG_DIR,
+) -> tuple[bool, str, str, bool]:
+    """Crea o actualiza la automatización 'Visión IA <cámara>' en automations.yaml
+    construyendo el YAML localmente a partir de parámetros estrictamente validados
+    (nunca acepta YAML libre desde el navegador)."""
+    if not isinstance(camera_id, int) or camera_id <= 0 or camera_id > 9999999:
+        return False, "Identificador de cámara no válido.", "", False
+    cam_ent = (camera_entity or "").strip().lower()
+    if not _SAFE_CAM_RE.match(cam_ent):
+        return False, "Entidad de cámara no válida (debe tener formato camera.nombre).", "", False
+    trig_ent = (trigger_entity or "").strip().lower()
+    if trig_ent and not _SAFE_TRIG_RE.match(trig_ent):
+        return False, "Sensor de disparo no válido (binary_sensor.*, sensor.* o input_boolean.*).", "", False
+    mob_svc = (ha_mobile_service or "").strip().lower()
+    if mob_svc and not _SAFE_MOB_RE.match(mob_svc):
+        return False, "Servicio móvil HA no válido (debe tener formato notify.mobile_app_*).", "", False
+
+    clean_name = re.sub(r"[\r\n\t\"'`$<>\\]", " ", (camera_name or f"Cámara {camera_id}")).strip()[:60] or f"Cámara {camera_id}"
+    slug = re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_") or f"cam_{camera_id}"
+    if not trig_ent:
+        trig_ent = f"binary_sensor.movimiento_{slug}"
+
+    auto_id = f"domopanel_vision_ia_cam_{int(camera_id)}"
+    alias_name = f"Visión IA {clean_name}"
+
+    persistent_step = {
+        "action": "persistent_notification.create",
+        "data": {
+            "title": "{{ (ojo_res.stdout | from_json).ha_title }}",
+            "message": "{{ (ojo_res.stdout | from_json).ha_message }}\n\n![Captura]({{ local_img }})",
+        },
+    }
+    if mob_svc:
+        notify_step: dict[str, Any] = {
+            "choose": [
+                {
+                    "conditions": [
+                        {
+                            "condition": "template",
+                            "value_template": "{{ (ojo_res.stdout | from_json).max_severity in ['warning', 'critical'] }}",
+                        }
+                    ],
+                    "sequence": [
+                        {
+                            "action": mob_svc,
+                            "data": {
+                                "title": "{{ (ojo_res.stdout | from_json).ha_title }}",
+                                "message": "{{ (ojo_res.stdout | from_json).ha_message }}",
+                                "data": {
+                                    "image": "{{ local_img }}",
+                                    "channel": "{{ 'alarm_stream_max' if (ojo_res.stdout | from_json).max_severity == 'critical' else 'domopanel_aviso' }}",
+                                    "importance": "high",
+                                    "priority": "high",
+                                    "ttl": 0,
+                                    "push": {
+                                        "interruption-level": "{{ 'critical' if (ojo_res.stdout | from_json).max_severity == 'critical' else 'active' }}",
+                                        "sound": {
+                                            "name": "default",
+                                            "critical": "{{ 1 if (ojo_res.stdout | from_json).max_severity == 'critical' else 0 }}",
+                                            "volume": 1.0,
+                                        },
+                                    },
+                                },
+                            },
+                        }
+                    ],
+                }
+            ],
+            "default": [persistent_step],
+        }
+    else:
+        notify_step = persistent_step
+
+    entry: dict[str, Any] = {
+        "id": auto_id,
+        "alias": alias_name,
+        "description": f"Automatización única para {clean_name}. Cada alerta guarda su propia foto única (auto-rotación de las 30 últimas).",
+        "triggers": [{"trigger": "state", "entity_id": trig_ent, "to": "on"}],
+        "conditions": [],
+        "actions": [
+            {
+                "variables": {
+                    "snap_name": f"vision_ia_{slug}_{{{{ now().strftime('%Y%m%d_%H%M%S') }}}}.jpg",
+                    "img_file": "/config/www/{{ snap_name }}",
+                    "local_img": "/local/{{ snap_name }}",
+                }
+            },
+            {
+                "action": "camera.snapshot",
+                "target": {"entity_id": cam_ent},
+                "data": {"filename": "{{ img_file }}"},
+            },
+            {"delay": "00:00:01"},
+            {
+                "action": "shell_command.domopanel_vision_ia",
+                "data": {
+                    "camera_id": str(camera_id),
+                    "camera_name": clean_name,
+                    "image_path": "{{ img_file }}",
+                },
+                "response_variable": "ojo_res",
+            },
+            {
+                "condition": "template",
+                "value_template": "{{ (ojo_res.stdout | from_json).notify_ha | default(false) }}",
+            },
+            notify_step,
+        ],
+        "mode": "single",
+    }
+
+    auto_path = config_dir / "automations.yaml"
+    existing: list[Any] = []
+    bak_name = ""
+    if auto_path.exists():
+        raw = auto_path.read_text(encoding="utf-8", errors="replace")
+        bak_name = f"automations.yaml.bak_vision_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+        shutil.copy2(auto_path, config_dir / bak_name)
+        if raw.strip():
+            try:
+                loaded = yaml.safe_load(raw)
+                if isinstance(loaded, list):
+                    existing = loaded
+            except Exception as exc:
+                return False, f"No se pudo leer automations.yaml actual ({str(exc)[:100]}).", bak_name, False
+
+    updated = False
+    for idx, item in enumerate(existing):
+        if isinstance(item, dict) and str(item.get("id") or "") == auto_id:
+            existing[idx] = entry
+            updated = True
+            break
+    if not updated:
+        existing.append(entry)
+
+    dumped = yaml.safe_dump(existing, allow_unicode=True, sort_keys=False, width=1000)
+    auto_path.write_text(dumped, encoding="utf-8")
+    verbo = "actualizado" if updated else "creado"
+    msg = (
+        f"Se ha {verbo} la automatización «{alias_name}» para el control de la cámara {clean_name}. "
+        "Puedes desactivarla cuando no quieras que Visión IA funcione o añadirle los tags y agruparla en la categoría que desees."
+    )
+    return True, msg, bak_name, updated
 
 
 async def fetch_supervisor_addons() -> list[dict[str, Any]]:
